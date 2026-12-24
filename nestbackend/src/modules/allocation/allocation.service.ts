@@ -13,22 +13,26 @@ import { randomUUID } from 'crypto';
 
 import { AllocationRound, AllocationRoundStatus, AllocationSummary } from './entities/allocation-round.entity';
 import { Allocation, AllocationStatus } from './entities/allocation.entity';
+import { AllocationPolicy } from './entities/allocation-policy.entity';
 import {
   MAX_ALLOCATION_INTERNSHIPS,
   MAX_ALLOCATION_STUDENTS,
   StartAllocationRoundInput,
 } from './dto/allocation-round.input';
+import { FairnessReport } from './dto/fairness-report.output';
 import { ALLOCATION_QUEUE, AllocationJobData, RUN_ALLOCATION_JOB } from './allocation.constants';
 import { AllocationQueries } from './allocation.queries';
+import { AllocationPolicyService } from './allocation-policy.service';
 import { solveAllocation } from './solver/allocation-solver';
+import { quotaMinimums, quotaOutcomes } from './quotas';
+import { groupByReason, summariseRound, toAllocationRow } from './round-results';
+import { buildFairnessReport } from './fairness-report';
 import { StudentsService } from '../students/students.service';
 import { InternshipsService } from '../internships/internships.service';
 import { Internship } from '../internships/entities/internship.entity';
-import { Student } from '../students/entities/student.entity';
 import { MatchingService, RankedStudent } from '../matching/matching.service';
 import { ApplicationsService } from '../applications/applications.service';
 import { AuthenticatedPrincipal } from '../../common/auth/principal';
-import { DistrictType, SocialCategory } from '../../enums/student.enums';
 
 const { PENDING, RUNNING, COMPLETED, PUBLISHED, FAILED, CANCELLED } = AllocationRoundStatus;
 
@@ -40,8 +44,9 @@ export type AllocationProgress = (processed: number, failed: number, total: numb
  *  1. `startRound` (admin) snapshots the students and internships, saves a
  *     PENDING round and queues it.
  *  2. `runRound` (worker) ranks every student with the ML service, then solves
- *     the seat assignment globally (see solver/allocation-solver.ts) and
- *     stores one provisional result per student. Round → COMPLETED.
+ *     the seat assignment globally (see solver/allocation-solver.ts), honouring
+ *     the round's reservation policy if it has one, and stores one provisional
+ *     result per student. Round → COMPLETED.
  *  3. `publishRound` (admin) re-checks seats and turns each allocation into a
  *     MATCHED application, which the company then accepts or rejects.
  */
@@ -54,6 +59,7 @@ export class AllocationService {
     @InjectRepository(Allocation) private readonly allocations: Repository<Allocation>,
     private readonly dataSource: DataSource,
     private readonly queries: AllocationQueries,
+    private readonly policies: AllocationPolicyService,
     private readonly studentsService: StudentsService,
     private readonly internshipsService: InternshipsService,
     private readonly matchingService: MatchingService,
@@ -71,6 +77,7 @@ export class AllocationService {
       throw new ConflictException('Another allocation round is pending or running. Wait for it to finish or cancel it.');
     }
 
+    const policy = input.policyId ? await this.policies.findOne(input.policyId) : undefined;
     const studentIds = await this.resolveStudents(input.studentIds);
     const internshipIds = await this.resolveInternships(input.internshipIds);
     const correlationId = randomUUID();
@@ -82,6 +89,7 @@ export class AllocationService {
         diversityBoost: input.diversityBoost,
         minScoreThreshold: input.minScoreThreshold,
         preferencesPerStudent: input.preferencesPerStudent,
+        policyId: policy?.id,
         studentIds,
         internshipIds,
         totalStudents: studentIds.length,
@@ -93,10 +101,12 @@ export class AllocationService {
 
     // BullMQ jobId = round id, so queueing the same round twice is a no-op.
     await this.queue.add(RUN_ALLOCATION_JOB, { roundId: round.id, correlationId }, { jobId: round.id });
+    const policyNote = policy ? `, policy "${policy.name}"` : '';
     this.logger.log(
-      `[${correlationId}] Queued allocation round ${round.id}: ${studentIds.length} students, ${internshipIds.length} internships`,
+      `[${correlationId}] Queued allocation round ${round.id}: ${studentIds.length} students, ` +
+        `${internshipIds.length} internships${policyNote}`,
     );
-    return round;
+    return Object.assign(round, { policy });
   }
 
   // ------------------------------------------------------------------
@@ -109,23 +119,12 @@ export class AllocationService {
    * failed to rank (ML down); throws UnrecoverableError when retrying can't help.
    */
   async runRound(roundId: string, onProgress?: AllocationProgress): Promise<AllocationSummary | null> {
-    // Claim the round. RUNNING is accepted too, so a job BullMQ re-delivers
-    // after a worker crash can pick the round back up.
-    const claim = await this.rounds.update(
-      { id: roundId, status: In([PENDING, RUNNING]) },
-      { status: RUNNING, startedAt: new Date(), processedStudents: 0, failedStudents: 0, error: null },
-    );
-    if (!claim.affected) {
+    if (!(await this.claim(roundId))) {
       this.logger.log(`Allocation round ${roundId} is no longer pending; skipping`);
       return null;
     }
 
-    const round = await this.rounds
-      .createQueryBuilder('r')
-      .addSelect(['r.studentIds', 'r.internshipIds'])
-      .where('r.id = :id', { id: roundId })
-      .getOneOrFail();
-
+    const round = await this.loadSnapshot(roundId);
     const students = await this.studentsService.findByIds(round.studentIds);
     const internships = await this.internshipsService.findByIds(round.internshipIds);
     const seats = await this.freeSeats(internships);
@@ -149,43 +148,20 @@ export class AllocationService {
         await onProgress?.(processed, failed, students.length);
       },
     );
-
     const failed = ranked.filter((r) => !r.result).length;
     if (ranked.length > 0 && failed === ranked.length) {
       throw new Error(`All ${failed} students failed to rank; first error: ${ranked[0]?.error}`);
     }
 
-    const started = Date.now();
-    const { assignments } = solveAllocation(
-      ranked.flatMap(({ student, result }) =>
-        (result?.matches ?? []).map((m) => ({ studentId: student.id, internshipId: m.internship_id, score: m.overall_score })),
-      ),
-      seats,
-    );
-    const solverMilliseconds = Date.now() - started;
-
-    const rows = ranked.map((r) => toAllocationRow(roundId, r, assignments));
-    const summary = summarise(ranked, rows, pool.length, seats, solverMilliseconds);
-
-    const stored = await this.dataSource.transaction(async (mgr) => {
-      const done = await mgr.update(
-        AllocationRound,
-        { id: roundId, status: RUNNING },
-        { status: COMPLETED, summary, completedAt: new Date(), processedStudents: students.length, failedStudents: failed, error: null },
-      );
-      if (!done.affected) return false; // cancelled while running
-      await mgr.delete(Allocation, { roundId });
-      for (let i = 0; i < rows.length; i += 500) await mgr.insert(Allocation, rows.slice(i, i + 500));
-      return true;
-    });
-    if (!stored) {
+    const { rows, summary } = this.solve(roundId, ranked, seats, pool.length, round.policy);
+    if (!(await this.storeResults(roundId, rows, summary))) {
       this.logger.log(`Allocation round ${roundId} was cancelled while running; results discarded`);
       return null;
     }
 
     this.logger.log(
       `[${round.correlationId}] Allocation round ${roundId} completed: ${summary.allocatedStudents}/${students.length} allocated, ` +
-        `${summary.seatsAvailable} seats, solver ${solverMilliseconds} ms`,
+        `${summary.seatsAvailable} seats, solver ${summary.solverMilliseconds} ms`,
     );
     return summary;
   }
@@ -283,13 +259,26 @@ export class AllocationService {
   // ------------------------------------------------------------------
 
   listRounds(take = 20): Promise<AllocationRound[]> {
-    return this.rounds.find({ order: { createdAt: 'DESC' }, take: Math.min(take, 100) });
+    return this.rounds.find({ relations: ['policy'], order: { createdAt: 'DESC' }, take: Math.min(take, 100) });
   }
 
   async findRound(id: string): Promise<AllocationRound> {
-    const round = await this.rounds.findOne({ where: { id } });
+    const round = await this.rounds.findOne({ where: { id }, relations: ['policy'] });
     if (!round) throw new NotFoundException(`Allocation round ${id} not found`);
     return round;
+  }
+
+  /** Who got seats in a round, by social category and district type, with fairness warnings. */
+  async fairnessReport(roundId: string): Promise<FairnessReport> {
+    const round = await this.findRound(roundId);
+    if (!round.summary) {
+      throw new BadRequestException(`Round ${roundId} has no results yet (it is ${round.status})`);
+    }
+    const rows = await this.allocations.find({
+      where: { roundId },
+      select: { status: true, score: true, preferenceRank: true, candidateCount: true, socialCategory: true, districtType: true },
+    });
+    return buildFairnessReport(roundId, rows, round.summary.quotas);
   }
 
   async results(
@@ -405,82 +394,76 @@ export class AllocationService {
     }
     return { publishable, skipped };
   }
-}
 
-// ----------------------------------------------------------------------------
-// Pure helpers
-// ----------------------------------------------------------------------------
-
-function toAllocationRow(
-  roundId: string,
-  { student, result, error }: RankedStudent,
-  assignments: ReadonlyMap<string, string>,
-): Partial<Allocation> {
-  const matches = result?.matches ?? [];
-  const base = { roundId, studentId: student.id, candidateCount: matches.length };
-  if (!result) return { ...base, status: AllocationStatus.UNALLOCATED, reason: `Ranking failed: ${error}` };
-  if (!matches.length) {
-    return { ...base, status: AllocationStatus.UNALLOCATED, reason: 'No eligible internship scored above the minimum score' };
+  /**
+   * Claim a round for this worker. RUNNING is accepted too, so a job BullMQ
+   * re-delivers after a worker crash can pick the round back up.
+   */
+  private async claim(roundId: string): Promise<boolean> {
+    const claim = await this.rounds.update(
+      { id: roundId, status: In([PENDING, RUNNING]) },
+      { status: RUNNING, startedAt: new Date(), processedStudents: 0, failedStudents: 0, error: null },
+    );
+    return !!claim.affected;
   }
-  const internshipId = assignments.get(student.id);
-  const rank = matches.findIndex((m) => m.internship_id === internshipId);
-  if (!internshipId || rank < 0) {
-    return {
-      ...base,
-      status: AllocationStatus.UNALLOCATED,
-      reason: `The seats in all ${matches.length} of the student’s eligible internships went to other students`,
-    };
+
+  /** The round with its student/internship snapshot (hidden by default) and its policy. */
+  private loadSnapshot(roundId: string): Promise<AllocationRound> {
+    return this.rounds
+      .createQueryBuilder('r')
+      .addSelect(['r.studentIds', 'r.internshipIds'])
+      .leftJoinAndSelect('r.policy', 'policy')
+      .where('r.id = :id', { id: roundId })
+      .getOneOrFail();
   }
-  return {
-    ...base,
-    status: AllocationStatus.ALLOCATED,
-    internshipId,
-    score: matches[rank].overall_score,
-    preferenceRank: rank + 1,
-  };
-}
 
-/** Same definition as the platform stats: SC/ST/OBC, or a rural/aspirational district. */
-function isUnderrepresented(s: Student): boolean {
-  return (
-    [SocialCategory.SC, SocialCategory.ST, SocialCategory.OBC].includes(s.socialCategory) ||
-    [DistrictType.RURAL, DistrictType.ASPIRATIONAL].includes(s.districtType)
-  );
-}
+  /** Solve the seat assignment (with quotas, if the round has a policy) and build rows + summary. */
+  private solve(
+    roundId: string,
+    ranked: RankedStudent[],
+    seats: ReadonlyMap<string, number>,
+    internshipsInPool: number,
+    policy?: AllocationPolicy,
+  ): { rows: Array<Partial<Allocation>>; summary: AllocationSummary } {
+    const pairs = ranked.flatMap(({ student, result }) =>
+      (result?.matches ?? []).map((m) => ({ studentId: student.id, internshipId: m.internship_id, score: m.overall_score })),
+    );
+    const withCandidates = ranked.filter((r) => r.result?.matches.length).length;
+    const capacity = Math.min(withCandidates, [...seats.values()].reduce((a, b) => a + b, 0));
+    const minimums = policy ? quotaMinimums(policy, ranked.map((r) => r.student), capacity) : undefined;
 
-function summarise(
-  ranked: RankedStudent[],
-  rows: Array<Partial<Allocation>>,
-  internshipsInPool: number,
-  seats: ReadonlyMap<string, number>,
-  solverMilliseconds: number,
-): AllocationSummary {
-  const allocated = rows.filter((r) => r.status === AllocationStatus.ALLOCATED);
-  const allocatedIds = new Set(allocated.map((r) => r.studentId));
-  const under = ranked.filter((r) => isUnderrepresented(r.student));
-  const n = allocated.length;
-  const round = (x: number, digits: number) => Math.round(x * 10 ** digits) / 10 ** digits;
+    const started = Date.now();
+    const { assignments } = solveAllocation(pairs, seats, minimums);
+    const solverMilliseconds = Date.now() - started;
 
-  return {
-    studentsConsidered: ranked.length,
-    allocatedStudents: n,
-    unallocatedStudents: ranked.length - n,
-    failedStudents: ranked.filter((r) => !r.result).length,
-    studentsWithoutCandidates: ranked.filter((r) => r.result && !r.result.matches.length).length,
-    internshipsInPool,
-    seatsAvailable: [...seats.values()].reduce((a, b) => a + b, 0),
-    seatsAllocated: n,
-    averageScore: n ? round(allocated.reduce((a, r) => a + (r.score ?? 0), 0) / n, 4) : undefined,
-    averagePreferenceRank: n ? round(allocated.reduce((a, r) => a + (r.preferenceRank ?? 0), 0) / n, 2) : undefined,
-    firstPreferenceCount: allocated.filter((r) => r.preferenceRank === 1).length,
-    underrepresentedStudents: under.length,
-    underrepresentedAllocated: under.filter((r) => allocatedIds.has(r.student.id)).length,
-    solverMilliseconds,
-  };
-}
+    const rows = ranked.map((r) => toAllocationRow(roundId, r, assignments));
+    const quotas = policy && minimums ? quotaOutcomes(policy, minimums, assignments) : undefined;
+    return { rows, summary: summariseRound({ ranked, rows, internshipsInPool, seats, solverMilliseconds, quotas }) };
+  }
 
-function groupByReason(skipped: ReadonlyMap<string, string>): Map<string, string[]> {
-  const groups = new Map<string, string[]>();
-  for (const [id, reason] of skipped) groups.set(reason, [...(groups.get(reason) ?? []), id]);
-  return groups;
+  /**
+   * Write results atomically: complete the round only if it is still RUNNING,
+   * replace any rows from an earlier attempt. Returns false if the round was
+   * cancelled meanwhile (nothing is written).
+   */
+  private storeResults(roundId: string, rows: Array<Partial<Allocation>>, summary: AllocationSummary): Promise<boolean> {
+    return this.dataSource.transaction(async (mgr) => {
+      const done = await mgr.update(
+        AllocationRound,
+        { id: roundId, status: RUNNING },
+        {
+          status: COMPLETED,
+          summary,
+          completedAt: new Date(),
+          processedStudents: summary.studentsConsidered,
+          failedStudents: summary.failedStudents,
+          error: null,
+        },
+      );
+      if (!done.affected) return false;
+      await mgr.delete(Allocation, { roundId });
+      for (let i = 0; i < rows.length; i += 500) await mgr.insert(Allocation, rows.slice(i, i + 500));
+      return true;
+    });
+  }
 }

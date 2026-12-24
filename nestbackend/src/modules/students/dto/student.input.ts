@@ -100,5 +100,10 @@ export class CreateStudentInput {
   userId?: string;
 }
 
+/**
+ * Every field optional, and with no defaults: a field left out of an update
+ * must stay as it is. (Inherited defaults would silently reset e.g.
+ * socialCategory to GENERAL, which corrupts diversity scoring and quotas.)
+ */
 @InputType()
-export class UpdateStudentInput extends PartialType(CreateStudentInput) {}
+export class UpdateStudentInput extends PartialType(CreateStudentInput, { omitDefaultValues: true }) {}

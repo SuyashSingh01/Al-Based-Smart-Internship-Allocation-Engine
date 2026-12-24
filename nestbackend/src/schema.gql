@@ -6,6 +6,7 @@ type Allocation {
   applicationId: String
   candidateCount: Int!
   createdAt: DateTime!
+  districtType: DistrictType
   id: ID!
   internship: Internship
   internshipId: String
@@ -13,10 +14,23 @@ type Allocation {
   reason: String
   roundId: String!
   score: Float
+  socialCategory: SocialCategory
   status: AllocationStatus!
   student: Student
   studentId: String!
   updatedAt: DateTime!
+}
+
+type AllocationPolicy {
+  createdAt: DateTime!
+  createdBy: String!
+  description: String
+
+  """The student attribute seats are reserved by."""
+  dimension: PolicyDimension!
+  id: ID!
+  name: String!
+  reservations: [Reservation!]!
 }
 
 type AllocationRound {
@@ -32,6 +46,8 @@ type AllocationRound {
   """Pairs scoring below this are never allocated."""
   minScoreThreshold: Float!
   name: String!
+  policy: AllocationPolicy
+  policyId: String
 
   """How many of each student’s top-ranked internships the solver may use."""
   preferencesPerStudent: Int!
@@ -81,6 +97,9 @@ type AllocationSummary {
 
   """Internships that still had free seats when the run started."""
   internshipsInPool: Int!
+
+  """Set when the round ran with a reservation policy."""
+  quotas: [QuotaOutcome!]
   seatsAllocated: Int!
   seatsAvailable: Int!
   solverMilliseconds: Int!
@@ -155,6 +174,13 @@ type CountByKey {
   key: String!
 }
 
+input CreateAllocationPolicyInput {
+  description: String
+  dimension: PolicyDimension!
+  name: String!
+  reservations: [ReservationInput!]!
+}
+
 input CreateApplicationInput {
   coverLetter: String
   internshipId: ID!
@@ -218,6 +244,43 @@ enum DistrictType {
   ASPIRATIONAL
   RURAL
   URBAN
+}
+
+type FairnessGroup {
+  """Students the solver gave a seat (before any publish-time skips)."""
+  allocated: Int!
+  averagePreferenceRank: Float
+  averageScore: Float
+  considered: Int!
+  group: String!
+
+  """
+  Selection rate ÷ the best-off group’s rate (1 = parity). Below 0.8 fails the four-fifths rule.
+  """
+  impactRatio: Float
+  published: Int!
+
+  """allocated ÷ considered."""
+  selectionRate: Float
+  shareOfAllocated: Float
+  shareOfConsidered: Float!
+
+  """Students with at least one eligible internship."""
+  withCandidates: Int!
+}
+
+type FairnessReport {
+  allocated: Int!
+  byDistrictType: [FairnessGroup!]!
+  bySocialCategory: [FairnessGroup!]!
+  considered: Int!
+
+  """
+  Plain-language warnings: groups failing the four-fifths rule, and unmet quotas.
+  """
+  flags: [String!]!
+  quotas: [QuotaOutcome!]
+  roundId: String!
 }
 
 type Internship {
@@ -331,6 +394,7 @@ type MatchingJob {
 
 type Mutation {
   cancelAllocationRound(id: ID!): AllocationRound!
+  createAllocationPolicy(input: CreateAllocationPolicyInput!): AllocationPolicy!
   createApplication(input: CreateApplicationInput!): Application!
   createCompany(input: CreateCompanyInput!): Company!
   createInternship(input: CreateInternshipInput!): Internship!
@@ -370,6 +434,11 @@ type PlatformStats {
   users: Int!
 }
 
+enum PolicyDimension {
+  DISTRICT_TYPE
+  SOCIAL_CATEGORY
+}
+
 enum QualificationLevel {
   DIPLOMA
   DOCTORATE
@@ -378,6 +447,9 @@ enum QualificationLevel {
 }
 
 type Query {
+  allocationFairness(roundId: ID!): FairnessReport!
+  allocationPolicies(take: Int = 50): [AllocationPolicy!]!
+  allocationPolicy(id: ID!): AllocationPolicy!
   allocationResults(roundId: ID!, skip: Int = 0, status: AllocationStatus, take: Int = 100): [Allocation!]!
   allocationRound(id: ID!): AllocationRound!
   allocationRounds(take: Int = 20): [AllocationRound!]!
@@ -405,11 +477,40 @@ type Query {
   users(role: UserRole, skip: Int = 0, take: Int = 50): [User!]!
 }
 
+type QuotaOutcome {
+  allocated: Int!
+  group: String!
+  share: Float!
+
+  """
+  Placements short of the target; > 0 only when too few of the group could be placed.
+  """
+  shortfall: Int!
+
+  """
+  Minimum placements wanted: floor(share × the most placements the round could make).
+  """
+  target: Int!
+}
+
 input RegisterInput {
   email: String!
   name: String!
   password: String!
   role: UserRole
+}
+
+type Reservation {
+  """A group of the policy dimension, e.g. SC or RURAL."""
+  group: String!
+
+  """Minimum share of the round’s placements reserved for the group (0–1)."""
+  share: Float!
+}
+
+input ReservationInput {
+  group: String!
+  share: Float!
 }
 
 input SingleMatchInput {
@@ -431,6 +532,7 @@ input StartAllocationRoundInput {
   internshipIds: [ID!]
   minScoreThreshold: Float! = 0.3
   name: String!
+  policyId: ID
   preferencesPerStudent: Int! = 20
   studentIds: [ID!]
 }
@@ -482,14 +584,14 @@ input UpdateCompanyInput {
 }
 
 input UpdateInternshipInput {
-  capacity: Int = 1
+  capacity: Int
   companyId: String
   companyName: String
   description: String
   durationMonths: Int
-  isActive: Boolean = true
+  isActive: Boolean
   location: String
-  minCgpa: Float = 0
+  minCgpa: Float
   preferredFields: [String!]
   preferredQualification: QualificationLevel
   preferredSkills: [String!]
@@ -503,19 +605,19 @@ input UpdateInternshipInput {
 input UpdateStudentInput {
   certifications: [String!]
   cgpa: Float
-  districtType: DistrictType = URBAN
+  districtType: DistrictType
   email: String
   fieldOfStudy: String
   languages: [String!]
   locationPreference: [String!]
   name: String
-  pastInternships: Int = 0
+  pastInternships: Int
   phone: String
   qualification: QualificationLevel
   resumeUrl: String
   sectorInterests: [String!]
   skills: [String!]
-  socialCategory: SocialCategory = GENERAL
+  socialCategory: SocialCategory
   userId: String
 }
 

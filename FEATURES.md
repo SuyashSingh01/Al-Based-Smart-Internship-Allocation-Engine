@@ -28,6 +28,7 @@ The system has three roles. Anyone who isn't logged in counts as a guest.
 | See applicants with their match scores; shortlist, accept, reject | | | ✅ (own listings) | ✅ |
 | Run batch matching for up to 1,000 students, with live progress | | | | ✅ |
 | Run allocation rounds: assign seats across all students, review, publish | | | | ✅ |
+| Create reservation (quota) policies; read fairness reports | | | | ✅ |
 | See their published allocation | | ✅ | | |
 | Platform statistics, user list, delete records, ML health check | | | | ✅ |
 
@@ -138,9 +139,11 @@ Admins can do everything the other roles can, on any record. They can also:
   - **live progress** is pushed over WebSocket: connect to the `/matching` namespace with an access token, send `subscribeJob` with the job ID, and receive `jobUpdate` events as students are processed.
 
 **Allocation rounds** (see [How allocation rounds work](#how-allocation-rounds-work))
-- **Start a round** (`startAllocationRound`) with a name, and optionally specific students and internships. It runs in the background.
+- **Create reservation policies** (`createAllocationPolicy`, `allocationPolicies`, `allocationPolicy`): reserve a share of placements for groups of one student attribute. That is either social category (SC, ST, OBC, EWS) or district type (RURAL, ASPIRATIONAL). Policies can't be edited, so every round can be audited against the exact rules it used.
+- **Start a round** (`startAllocationRound`) with a name, optionally specific students and internships, and optionally a reservation policy. It runs in the background.
 - **Follow it** with `allocationRound(id)` / `allocationRounds`, or live over the same WebSocket (`subscribeJob` with the round ID).
 - **Review the provisional results** (`allocationResults`): one row per student, with the allocated internship, score and preference rank, or the reason the student wasn't placed. Filter by status.
+- **Check fairness** (`allocationFairness`): see [Fairness report](#fairness-report).
 - **Publish** (`publishAllocationRound`) to turn the results into applications, or **cancel** (`cancelAllocationRound`) to discard them.
 
 **Platform**
@@ -195,22 +198,48 @@ Matching gives each student a ranked list. An allocation round goes further and 
 2. **Rank.** The worker ranks every student with the ML service. Only each student's top *K* eligible internships (default 20) scoring above the round's minimum (default 0.3) can be allocated.
 3. **Solve.** A solver assigns the seats exactly ([`allocation-solver.ts`](nestbackend/src/modules/allocation/solver/allocation-solver.ts)). Its goals, in order:
    1. place as many students as possible;
-   2. among those placements, get the highest total match score.
+   2. meet the round's reservation quotas, if it has a policy;
+   3. among those placements, get the highest total match score.
 
-   So a strong candidate may get their second choice when that lets another student, who fits only that seat, also be placed. 5,000 students solve in under a second.
+   So a strong candidate may get their second choice when that lets another student, who fits only that seat, also be placed. 5,000 students solve in under a second, with or without quotas.
 4. **Review.** The round becomes `COMPLETED`. It has one result per student and a summary:
    - students placed and not placed;
    - seats available and seats used;
    - average score and average preference rank;
    - how many students got their first choice;
-   - how many under-represented students were placed.
+   - how many under-represented students were placed;
+   - with a policy, each reserved group's target, placements and shortfall.
 
-   Students and companies can't see anything yet.
+   Each result row also stores the student's social category and district type as they were at run time. Students and companies can't see anything yet.
 5. **Publish.** Seats are checked again first. If an internship closed or filled up in the meantime, its lowest-scoring allocations are skipped, each with a reason. Every other allocation becomes a `MATCHED` application linked to its match score, which the company then accepts or rejects.
 
 While a published allocation is still `MATCHED`, it **holds its seat**. Later rounds won't offer that seat again or allocate that student again, until the company decides or the student withdraws.
 
 If the ML service is down, the round is retried 3 times and then marked `FAILED` with the error.
+
+### Reservation quotas
+
+A policy reserves a minimum share of a round's placements for groups of one attribute, for example SC 15%, ST 7.5%, OBC 27%, EWS 10%. These are illustrative, not defaults: each policy sets its own shares.
+
+- **Target per group** = floor(share × the most placements the round can make), where the most placements = min(seats available, students with at least one eligible internship). Example: 15% of 200 possible placements is 30.
+- **The quota changes who is placed, never how many.** A reserved student can take a seat from a higher-scoring student, but the solver never leaves a seat empty or a placeable student out to meet a quota.
+- **Quotas are minimums, not caps.** Students from reserved groups can also win open seats on merit.
+- **Unmet quotas are reported, not forced.** If too few students of a group are eligible, the round records the shortfall and the fairness report flags it.
+- **One attribute per policy.** Social categories and district types are each a clean split of students. Combining both (overlapping groups, like India's horizontal reservation) needs a different solver; see the roadmap.
+
+### Fairness report
+
+`allocationFairness(roundId)` breaks a completed or published round down by social category and by district type. For each group it shows:
+- how many students were considered and how many had an eligible internship;
+- how many were allocated, and how many published;
+- the **selection rate** (allocated ÷ considered) and the group's share of all placements;
+- the **impact ratio**: the group's selection rate divided by the best-off group's (1 = parity).
+
+It also returns plain-language **flags**:
+- any group of at least 5 students whose impact ratio is below **0.8** (the "four-fifths rule" used in fair-hiring audits);
+- any quota that wasn't met.
+
+The report uses the group snapshot stored on each result row, so later profile edits don't change past reports.
 
 **Other ML service endpoints.** These are protected by an API key, but the backend does not call them yet:
 - `/matching/batch` and `/matching/single`;
@@ -277,12 +306,7 @@ These are the main limitations. The roadmap below addresses them.
 11. **Live updates are for admins only.** Students and companies have no real-time notifications.
 12. **List queries don't return a total count.**
 13. **Location is compared as text.** "Gurugram" and "Gurgaon" don't match, and distance isn't considered.
-14. **Diversity is a fixed bonus, not a policy.** EWS gets no boost, and reservation percentages can't be set.
-15. **Partial updates reset fields to their defaults.** `UpdateStudentInput` and `UpdateInternshipInput` inherit the create inputs' defaults. Leaving a field out of an update overwrites it:
-    - `updateStudent` sets `socialCategory` to GENERAL, `districtType` to URBAN and `pastInternships` to 0;
-    - `updateInternship` sets `capacity` to 1, `isActive` to true and `minCgpa` to 0.
-
-    This silently corrupts the data that diversity scoring and allocation rely on.
+14. **Quotas cover one attribute at a time.** A policy reserves by social category *or* district type, not both together. Overlapping (horizontal) reservations, gender and PwD aren't supported yet. In the ML score, the diversity factor still gives EWS no boost.
 
 ---
 
@@ -310,8 +334,8 @@ Each item says **what** to build, **why** it matters, and **what existing code i
 
 | # | Feature | What to build | Why it stands out |
 |---|---|---|---|
-| B1 | **Reservation and quota rules** | Versioned allocation policies: percentage of seats per category (SC/ST/OBC/EWS/PwD), a share for aspirational districts, a gender share. They are enforced as hard limits inside the allocation (A1), not as a +0.2 bonus. Every round records which policy version it used. | Matches how reservation actually works in India, and makes outcomes provable and auditable. |
-| B2 | **Fairness report** | A `fairnessReport(roundId)` query. It compares each group's selection rate with its share of applicants, by category, district and gender. It also shows the disparate-impact ratio (the "four-fifths rule") and score distributions per group. An alert fires if a group falls below a threshold. | Very few matching systems can show their results are fair. Builds on the existing `underrepresentedStudentsMatched` stat. |
+| B1 | **Reservation and quota rules** ✅ *Done for one attribute per policy*, see [Reservation quotas](#reservation-quotas) | Versioned allocation policies: percentage of seats per category (SC/ST/OBC/EWS/PwD), a share for aspirational districts, a gender share. They are enforced as hard limits inside the allocation (A1), not as a +0.2 bonus. Every round records which policy version it used. | Matches how reservation actually works in India, and makes outcomes provable and auditable. |
+| B2 | **Fairness report** ✅ *Done per round*, see [Fairness report](#fairness-report) | A `fairnessReport(roundId)` query. It compares each group's selection rate with its share of applicants, by category, district and gender. It also shows the disparate-impact ratio (the "four-fifths rule") and score distributions per group. An alert fires if a group falls below a threshold. | Very few matching systems can show their results are fair. Builds on the existing `underrepresentedStudentsMatched` stat. |
 | B3 | **Stable matching with preferences** | Students rank their top N internships. Companies rank their applicants, or use the ML score. Allocation uses deferred acceptance (Gale–Shapley) together with the quotas from B1. | A provable guarantee: no student and internship would both rather be matched to each other than to what they got. A strong, defensible story for a government scheme. |
 | B4 | **Skill-gap and "why not" explanations** | For internships a student just missed, return exactly what was missing (CGPA gap, missing skills, language) and suggest free courses (SWAYAM, NPTEL, Skill India) mapped to each skill. | Turns a rejection into a next step. The reasons are already computed in `is_eligible` and then discarded. |
 | B5 | **What-if simulator** | An admin runs a round in dry-run mode with different weights or quota policies. Two runs can be compared on placement rate, average score, fairness numbers, and which students' outcomes would change. Nothing is saved. | Lets decision-makers try a policy before using it. |
@@ -345,6 +369,6 @@ The project's name promises **allocation**, and the backend currently stops at r
 | Phase | Focus | Items |
 |---|---|---|
 | **1. Make allocation real** | Complete the loop from offer to acceptance, and make it safe for real users | ~~A1~~ ✅, A2, A4, A3, A5, A6, A7 |
-| **2. Fairness and quality** | Features that make it stand out, plus cleaner data | B1, B2, B3, B4, C3, A8, A9, A10, A11 |
+| **2. Fairness and quality** | Features that make it stand out, plus cleaner data | ~~B1~~ ✅, ~~B2~~ ✅, B3, B4, C3, A8, A9, A10, A11 |
 | **3. Smarter models** | Learn from real results and scale up | C1, C2, C5, B5, B7, C4, C6, C7 |
 | **4. Wider reach and operations** | Reach more students and run reliably | B6, B8, C8, C9, C10, C11, C12, C13, C14 |
