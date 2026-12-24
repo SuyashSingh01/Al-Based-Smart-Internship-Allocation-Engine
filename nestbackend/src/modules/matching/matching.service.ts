@@ -13,8 +13,11 @@ import { MatchingJob, JobStatus } from './entities/matching-job.entity';
 import { MatchResult, MatchScore } from './entities/match.entity';
 import { MatchRequestInput, MAX_BATCH_STUDENTS, SingleMatchInput } from './dto/match-request.input';
 import { BATCH_MATCH_JOB, BatchMatchJobData, MATCHING_QUEUE } from './queue/matching-queue.constants';
-import { MlClientService, MlMatchResult } from './ml-client.service';
+import { MlClientService, MlMatchResult, RankOptions } from './ml-client.service';
 import { AuthenticatedPrincipal, isStudent } from '../../common/auth/principal';
+
+/** One student's ranking: the ML result, or the error that stopped it. */
+export type RankedStudent = { student: Student; result?: MlMatchResult; error?: string };
 
 /** Per-student outcome of a batch run, kept in MatchingJob.result. */
 export type BatchStudentOutcome = {
@@ -130,34 +133,29 @@ export class MatchingService {
     const internships = await this.loadInternshipPool(data.internshipIds);
     if (!internships.length) throw new Error('No eligible internships available at execution time');
 
-    const outcomes: BatchStudentOutcome[] = [];
-    let processed = 0;
-    let failed = 0;
-
-    await runWithConcurrency(students, RANK_CONCURRENCY, async (student) => {
-      try {
-        const result = await this.ml.rank(student, internships, {
-          maxMatches: data.options.maxMatchesPerStudent,
-          minScore: data.options.minScoreThreshold,
-          diversityBoost: data.options.diversityBoost,
-          correlationId: data.correlationId,
-        });
-        await this.persistMatches(result, { prune: data.internshipIds === null });
-        const top = result.matches[0];
-        outcomes.push({
-          studentId: student.id,
-          matches: result.total_matches,
-          topInternshipId: top?.internship_id,
-          topScore: top?.overall_score,
-        });
-      } catch (err) {
-        failed++;
-        outcomes.push({ studentId: student.id, matches: 0, error: (err as Error).message });
-        this.logger.warn(`[${data.correlationId}] Student ${student.id} failed: ${(err as Error).message}`);
-      }
-      processed++;
-      await onStudentDone?.(processed, failed);
+    const ranked = await this.rankAndPersist(
+      students,
+      internships,
+      {
+        maxMatches: data.options.maxMatchesPerStudent,
+        minScore: data.options.minScoreThreshold,
+        diversityBoost: data.options.diversityBoost,
+        correlationId: data.correlationId,
+      },
+      { prune: data.internshipIds === null },
+      onStudentDone,
+    );
+    const outcomes: BatchStudentOutcome[] = ranked.map(({ student, result, error }) => {
+      if (!result) return { studentId: student.id, matches: 0, error };
+      const top = result.matches[0];
+      return {
+        studentId: student.id,
+        matches: result.total_matches,
+        topInternshipId: top?.internship_id,
+        topScore: top?.overall_score,
+      };
     });
+    const failed = ranked.filter((r) => !r.result).length;
 
     if (students.length > 0 && failed === students.length) {
       throw new Error(`All ${failed} students failed to rank; first error: ${outcomes[0]?.error}`);
@@ -170,6 +168,39 @@ export class MatchingService {
       internshipPoolSize: internships.length,
       outcomes,
     };
+  }
+
+  /**
+   * Rank each student against `internships` with bounded concurrency and
+   * persist the scores. Never throws for one student: a failure comes back as
+   * `error` on that student's entry. Entries are in completion order.
+   */
+  async rankAndPersist(
+    students: Student[],
+    internships: Internship[],
+    options: RankOptions,
+    persist: { prune: boolean },
+    onStudentDone?: (processed: number, failed: number) => Promise<void>,
+  ): Promise<RankedStudent[]> {
+    const ranked: RankedStudent[] = [];
+    let processed = 0;
+    let failed = 0;
+
+    await runWithConcurrency(students, RANK_CONCURRENCY, async (student) => {
+      try {
+        const result = await this.ml.rank(student, internships, options);
+        await this.persistMatches(result, persist);
+        ranked.push({ student, result });
+      } catch (err) {
+        failed++;
+        ranked.push({ student, error: (err as Error).message });
+        this.logger.warn(`[${options.correlationId}] Student ${student.id} failed: ${(err as Error).message}`);
+      }
+      processed++;
+      await onStudentDone?.(processed, failed);
+    });
+
+    return ranked;
   }
 
   async getJobStatus(jobId: string): Promise<MatchingJob> {

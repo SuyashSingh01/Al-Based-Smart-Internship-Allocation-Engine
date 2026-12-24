@@ -2,7 +2,103 @@
 # THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
 # ------------------------------------------------------
 
+type Allocation {
+  applicationId: String
+  candidateCount: Int!
+  createdAt: DateTime!
+  id: ID!
+  internship: Internship
+  internshipId: String
+  preferenceRank: Int
+  reason: String
+  roundId: String!
+  score: Float
+  status: AllocationStatus!
+  student: Student
+  studentId: String!
+  updatedAt: DateTime!
+}
+
+type AllocationRound {
+  completedAt: DateTime
+  correlationId: String
+  createdAt: DateTime!
+  createdBy: String!
+  diversityBoost: Boolean!
+  error: String
+  failedStudents: Int!
+  id: ID!
+
+  """Pairs scoring below this are never allocated."""
+  minScoreThreshold: Float!
+  name: String!
+
+  """How many of each student’s top-ranked internships the solver may use."""
+  preferencesPerStudent: Int!
+  processedStudents: Int!
+  publishedAt: DateTime
+  publishedBy: String
+
+  """Allocations turned into applications when the round was published."""
+  publishedCount: Int!
+
+  """Allocations that could not be published; see each allocation’s reason."""
+  skippedCount: Int!
+  startedAt: DateTime
+  status: AllocationRoundStatus!
+  summary: AllocationSummary
+  totalInternships: Int!
+  totalStudents: Int!
+  updatedAt: DateTime!
+}
+
+enum AllocationRoundStatus {
+  CANCELLED
+  COMPLETED
+  FAILED
+  PENDING
+  PUBLISHED
+  RUNNING
+}
+
+enum AllocationStatus {
+  ALLOCATED
+  PUBLISHED
+  SKIPPED
+  UNALLOCATED
+}
+
+type AllocationSummary {
+  allocatedStudents: Int!
+
+  """1 = the student’s highest-ranked internship."""
+  averagePreferenceRank: Float
+  averageScore: Float
+
+  """Students the ML service failed to rank."""
+  failedStudents: Int!
+  firstPreferenceCount: Int!
+
+  """Internships that still had free seats when the run started."""
+  internshipsInPool: Int!
+  seatsAllocated: Int!
+  seatsAvailable: Int!
+  solverMilliseconds: Int!
+
+  """Students ranked in this run."""
+  studentsConsidered: Int!
+
+  """Students with no eligible internship above the minimum score."""
+  studentsWithoutCandidates: Int!
+  unallocatedStudents: Int!
+  underrepresentedAllocated: Int!
+
+  """SC/ST/OBC students or students from rural/aspirational districts."""
+  underrepresentedStudents: Int!
+}
+
 type Application {
+  allocationRoundId: String
   appliedAt: DateTime!
   coverLetter: String
   id: ID!
@@ -234,12 +330,14 @@ type MatchingJob {
 }
 
 type Mutation {
+  cancelAllocationRound(id: ID!): AllocationRound!
   createApplication(input: CreateApplicationInput!): Application!
   createCompany(input: CreateCompanyInput!): Company!
   createInternship(input: CreateInternshipInput!): Internship!
   createStudent(input: CreateStudentInput!): Student!
   login(loginInput: LoginInput!): AuthResponse!
   logout: Boolean!
+  publishAllocationRound(id: ID!): AllocationRound!
   refreshTokens(refreshToken: String!): AuthResponse!
   register(registerInput: RegisterInput!): AuthResponse!
   removeApplication(id: ID!): Boolean!
@@ -247,6 +345,7 @@ type Mutation {
   removeInternship(id: ID!): Boolean!
   removeStudent(id: ID!): Boolean!
   runSingleMatch(input: SingleMatchInput!): MatchResult!
+  startAllocationRound(input: StartAllocationRoundInput!): AllocationRound!
   startBatchMatch(input: MatchRequestInput!): MatchingJob!
   updateApplicationStatus(id: ID!, input: UpdateApplicationStatusInput!): Application!
   updateCompany(id: ID!, input: UpdateCompanyInput!): Company!
@@ -279,6 +378,9 @@ enum QualificationLevel {
 }
 
 type Query {
+  allocationResults(roundId: ID!, skip: Int = 0, status: AllocationStatus, take: Int = 100): [Allocation!]!
+  allocationRound(id: ID!): AllocationRound!
+  allocationRounds(take: Int = 20): [AllocationRound!]!
   application(id: ID!): Application!
   applications(skip: Int = 0, take: Int = 100): [Application!]!
   applicationsByInternship(internshipId: ID!): [Application!]!
@@ -291,6 +393,7 @@ type Query {
   matchingJobStatus(jobId: ID!): MatchingJob!
   matchingJobs(take: Int = 20): [MatchingJob!]!
   me: User!
+  myAllocations: [Allocation!]!
   myApplications: [Application!]!
   myCompany: Company
   myMatches(take: Int = 20): [MatchScore!]!
@@ -321,6 +424,15 @@ enum SocialCategory {
   OBC
   SC
   ST
+}
+
+input StartAllocationRoundInput {
+  diversityBoost: Boolean! = true
+  internshipIds: [ID!]
+  minScoreThreshold: Float! = 0.3
+  name: String!
+  preferencesPerStudent: Int! = 20
+  studentIds: [ID!]
 }
 
 type Student {
