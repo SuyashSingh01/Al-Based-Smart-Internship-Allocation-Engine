@@ -5,7 +5,7 @@ This document has two parts:
 1. **[What the system can do today](#part-1--what-the-system-can-do-today)**, role by role, as built in the code.
 2. **[Roadmap](#part-2--roadmap)**: the features still to build, grouped into must-have, unique and advanced.
 
-**Scope:** the backend only, meaning the NestJS GraphQL API (`nestbackend/src`) and the FastAPI ML service (`nestbackend/ml-service`). Everything below works through the API. The Next.js app in `frontend/` is a static prototype that shows hard-coded data and is not connected to the API. It is outside the scope of this plan.
+**Scope:** the backend only, meaning the NestJS GraphQL API (`nestbackend/src`) and the FastAPI ML service (`nestbackend/ml-service`). Everything below works through the API. The Next.js app in `frontend/` consumes the same API and exposes these capabilities per role; this plan doesn't track UI work.
 
 ---
 

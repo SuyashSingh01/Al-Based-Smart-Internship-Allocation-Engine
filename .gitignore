@@ -60,6 +60,11 @@ desktop.ini
 .temp/
 .tmp/
 
+# Next.js build output and editor swap files
+**/.next/
+*.tsbuildinfo
+*.swp
+
 # Runtime data
 pids
 *.pid
