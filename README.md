@@ -4,6 +4,8 @@
 
 A **production-grade AI/ML-powered internship matching system** designed for the PM Internship Scheme to intelligently match thousands of students with internship opportunities while ensuring affirmative action compliance and optimal allocation.
 
+> 📋 **[FEATURES.md](FEATURES.md)** lists what each role (student, company, admin) can do today, the known gaps, and the backend roadmap.
+
 ## What Has Been Built
 
 ### 1. **ML Service (Python/FastAPI)** ✅

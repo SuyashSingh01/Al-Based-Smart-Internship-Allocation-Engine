@@ -34,6 +34,7 @@ const allowedOrigins = (process.env.CLIENT_URL ?? 'http://localhost:3001')
  * batch jobs and their results are admin-only.
  *
  * Then: emit `subscribeJob` with the job id → receive `jobUpdate` events.
+ * Allocation rounds use the same channel: subscribe with the round id.
  *
  * Scaling note: with several API replicas, the worker emitting an update may
  * not be the replica holding the socket. Add `@socket.io/redis-adapter` so

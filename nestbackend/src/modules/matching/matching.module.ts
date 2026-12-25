@@ -33,6 +33,6 @@ import { AuthModule } from '../auth/auth.module';
     AuthModule, // TokenService for WebSocket handshake auth
   ],
   providers: [MatchingService, MlClientService, MatchingResolver, MatchingGateway, MatchingProcessor],
-  exports: [MatchingService, MlClientService],
+  exports: [MatchingService, MlClientService, MatchingGateway],
 })
 export class MatchingModule {}

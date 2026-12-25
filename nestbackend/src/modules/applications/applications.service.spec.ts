@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
 import { ApplicationsService, APPLICATION_TRANSITIONS } from './applications.service';
 import { Application, ApplicationStatus } from './entities/application.entity';
 import { Internship } from '../internships/entities/internship.entity';
@@ -146,6 +146,72 @@ describe('ApplicationsService', () => {
       await expect(
         service.updateStatus(companyP, 'app-1', { status: ApplicationStatus.REJECTED }),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('applyAllocations', () => {
+    const txRepo = { find: jest.fn(), update: jest.fn(), insert: jest.fn() };
+    const mgr = { getRepository: () => txRepo, query: jest.fn() };
+    const existing = (studentId: string, internshipId: string, status: ApplicationStatus) =>
+      ({ id: `app-${studentId}-${internshipId}`, studentId, internshipId, status }) as Application;
+    const apply = (pairs: Array<[string, string]>) =>
+      service.applyAllocations(
+        mgr as never,
+        'round-1',
+        pairs.map(([studentId, internshipId]) => ({ studentId, internshipId })),
+      );
+
+    beforeEach(() => {
+      txRepo.insert.mockImplementation((rows: unknown[]) =>
+        Promise.resolve({ identifiers: rows.map((_, i) => ({ id: `new-${i}` })) }),
+      );
+    });
+
+    it('creates a MATCHED application tagged with the round when none exists', async () => {
+      txRepo.find.mockResolvedValue([]);
+      const out = await apply([['s1', 'X']]);
+      expect(txRepo.insert).toHaveBeenCalledWith([
+        expect.objectContaining({ studentId: 's1', internshipId: 'X', status: ApplicationStatus.MATCHED, allocationRoundId: 'round-1' }),
+      ]);
+      expect(out.get('s1')).toEqual({ applicationId: 'new-0' });
+    });
+
+    it('moves a PENDING application to MATCHED and tags an already MATCHED one', async () => {
+      txRepo.find.mockResolvedValue([
+        existing('s1', 'X', ApplicationStatus.PENDING),
+        existing('s2', 'Y', ApplicationStatus.MATCHED),
+      ]);
+      const out = await apply([['s1', 'X'], ['s2', 'Y']]);
+      expect(txRepo.update).toHaveBeenCalledWith(
+        { id: In(['app-s1-X']) },
+        expect.objectContaining({ status: ApplicationStatus.MATCHED, allocationRoundId: 'round-1' }),
+      );
+      expect(txRepo.update).toHaveBeenCalledWith({ id: In(['app-s2-Y']) }, { allocationRoundId: 'round-1' });
+      expect(out.get('s1')).toEqual({ applicationId: 'app-s1-X' });
+      expect(out.get('s2')).toEqual({ applicationId: 'app-s2-Y' });
+      expect(txRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('skips pairs with a final decision and students placed elsewhere', async () => {
+      txRepo.find.mockResolvedValue([
+        existing('s1', 'X', ApplicationStatus.REJECTED),
+        existing('s2', 'OTHER', ApplicationStatus.ACCEPTED),
+        existing('s3', 'Z', ApplicationStatus.ACCEPTED),
+      ]);
+      const out = await apply([['s1', 'X'], ['s2', 'Y'], ['s3', 'Z']]);
+      const reason = (studentId: string) => (out.get(studentId) as { skipReason: string }).skipReason;
+      expect(reason('s1')).toContain('rejected');
+      expect(reason('s2')).toContain('accepted another internship');
+      // Already accepted for the allocated internship: linked, not changed.
+      expect(out.get('s3')).toEqual({ applicationId: 'app-s3-Z' });
+      expect(txRepo.insert).not.toHaveBeenCalled();
+      expect(txRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('links match scores to the applications of the round', async () => {
+      txRepo.find.mockResolvedValue([]);
+      await apply([['s1', 'X']]);
+      expect(mgr.query).toHaveBeenCalledWith(expect.stringContaining('UPDATE match_scores'), ['round-1']);
     });
   });
 });

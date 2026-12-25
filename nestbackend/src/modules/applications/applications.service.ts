@@ -7,7 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Application, ApplicationStatus } from './entities/application.entity';
 import { Internship } from '../internships/entities/internship.entity';
 import { MatchScore } from '../matching/entities/match.entity';
@@ -49,6 +49,9 @@ export const APPLICATION_TRANSITIONS: Record<ApplicationStatus, ApplicationStatu
   [ApplicationStatus.REJECTED]: [],
   [ApplicationStatus.WITHDRAWN]: [],
 };
+
+/** Result of publishing one allocation: the application it became, or why it was skipped. */
+export type AllocationPublishOutcome = { applicationId: string } | { skipReason: string };
 
 @Injectable()
 export class ApplicationsService {
@@ -181,6 +184,90 @@ export class ApplicationsService {
   async remove(id: string): Promise<boolean> {
     const result = await this.repo.delete(id);
     return (result.affected ?? 0) > 0;
+  }
+
+  /**
+   * Publish allocations as applications, inside the caller's transaction.
+   * Each pair is one student's allocated internship. Per pair:
+   *
+   *  - no application yet           → create one, MATCHED
+   *  - PENDING                      → move to MATCHED
+   *  - MATCHED                      → keep, tag with the round
+   *  - ACCEPTED                     → keep as is (already placed there)
+   *  - REJECTED / WITHDRAWN         → skip (a final decision was made)
+   *  - student ACCEPTED elsewhere   → skip (placed since the round ran)
+   *
+   * Tagged applications get `allocationRoundId`, and their match scores are
+   * linked so recruiters see why the student was allocated.
+   */
+  async applyAllocations(
+    manager: EntityManager,
+    roundId: string,
+    pairs: Array<{ studentId: string; internshipId: string }>,
+  ): Promise<Map<string, AllocationPublishOutcome>> {
+    const outcomes = new Map<string, AllocationPublishOutcome>();
+    if (!pairs.length) return outcomes;
+
+    const repo = manager.getRepository(Application);
+    const existing = await repo.find({ where: { studentId: In(pairs.map((p) => p.studentId)) } });
+    const placed = new Set(
+      existing.filter((a) => a.status === ApplicationStatus.ACCEPTED).map((a) => a.studentId),
+    );
+    const byPair = new Map(existing.map((a) => [`${a.studentId}:${a.internshipId}`, a]));
+
+    const toCreate: Array<Partial<Application>> = [];
+    const toMatch: string[] = [];
+    const toTag: string[] = [];
+    const now = new Date();
+
+    for (const { studentId, internshipId } of pairs) {
+      const app = byPair.get(`${studentId}:${internshipId}`);
+      if (app?.status === ApplicationStatus.ACCEPTED) {
+        outcomes.set(studentId, { applicationId: app.id });
+      } else if (placed.has(studentId)) {
+        outcomes.set(studentId, { skipReason: 'Student accepted another internship after the round ran' });
+      } else if (!app) {
+        toCreate.push({ studentId, internshipId, status: ApplicationStatus.MATCHED, allocationRoundId: roundId, respondedAt: now });
+      } else if (app.status === ApplicationStatus.MATCHED) {
+        toTag.push(app.id);
+        outcomes.set(studentId, { applicationId: app.id });
+      } else if (APPLICATION_TRANSITIONS[app.status].includes(ApplicationStatus.MATCHED)) {
+        toMatch.push(app.id);
+        outcomes.set(studentId, { applicationId: app.id });
+      } else {
+        outcomes.set(studentId, {
+          skipReason: `The application for this internship was ${app.status.toLowerCase()} earlier`,
+        });
+      }
+    }
+
+    if (toMatch.length) {
+      await repo.update(
+        { id: In(toMatch) },
+        { status: ApplicationStatus.MATCHED, allocationRoundId: roundId, respondedAt: now },
+      );
+    }
+    if (toTag.length) await repo.update({ id: In(toTag) }, { allocationRoundId: roundId });
+    for (let i = 0; i < toCreate.length; i += 500) {
+      const chunk = toCreate.slice(i, i + 500);
+      const { identifiers } = await repo.insert(chunk);
+      chunk.forEach((a, j) => outcomes.set(a.studentId!, { applicationId: identifiers[j].id as string }));
+    }
+
+    await manager.query(
+      `UPDATE match_scores m SET "applicationId" = a.id
+         FROM applications a
+        WHERE a."allocationRoundId" = $1
+          AND m."studentId" = a."studentId"
+          AND m."internshipId" = a."internshipId"
+          AND m."applicationId" IS NULL`,
+      [roundId],
+    );
+
+    this.logger.log(
+      `Allocation round ${roundId}: ${toCreate.length} applications created, ${toMatch.length} matched, ${toTag.length} tagged`,
+    );
+    return outcomes;
   }
 
   // ------------------------------------------------------------------

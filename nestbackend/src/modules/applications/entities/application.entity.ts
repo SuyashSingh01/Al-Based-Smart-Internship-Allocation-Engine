@@ -69,6 +69,15 @@ export class Application {
   @OneToOne(() => MatchScore, (score) => score.application, { nullable: true })
   matchScore?: MatchScore;
 
+  /**
+   * Set when a published allocation round created or matched this
+   * application. While such an application is MATCHED it holds a seat: later
+   * rounds won't allocate that seat or that student again.
+   */
+  @Field({ nullable: true })
+  @Column({ type: 'uuid', nullable: true })
+  allocationRoundId?: string;
+
   @Field()
   @CreateDateColumn()
   appliedAt!: Date;

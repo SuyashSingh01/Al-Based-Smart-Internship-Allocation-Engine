@@ -23,6 +23,7 @@ import { AuditInterceptor } from './common/interceptors/audit.interceptor';
 import { CacheModule } from './common/cache/cache.module';
 import { GqlThrottlerGuard } from './common/guards/gql-throttler.guard';
 import { StatsModule } from './modules/stats/stats.module';
+import { AllocationModule } from './modules/allocation/allocation.module';
 
 @Module({
   imports: [
@@ -89,6 +90,7 @@ import { StatsModule } from './modules/stats/stats.module';
     MatchingModule,
     HealthModule,
     StatsModule,
+    AllocationModule,
   ],
   providers: [
     {
