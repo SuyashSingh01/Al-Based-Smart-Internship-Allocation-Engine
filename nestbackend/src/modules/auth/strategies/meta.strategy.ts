@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { Profile, Strategy } from 'passport-facebook';
+import { configOr } from '../../../common/config/config-or';
 
 import { AuthProvider } from '../enums/auth-provider.enum';
 import { OAuthProfile } from '../interfaces/oauth-profile.interface';
@@ -16,12 +17,9 @@ export class MetaStrategy extends PassportStrategy(Strategy, 'meta') {
 
   constructor(config: ConfigService) {
     super({
-      clientID: config.get<string>('META_CLIENT_ID', 'missing'),
-      clientSecret: config.get<string>('META_CLIENT_SECRET', 'missing'),
-      callbackURL: config.get<string>(
-        'META_CALLBACK_URL',
-        'http://localhost:3000/auth/meta/callback',
-      ),
+      clientID: configOr(config, 'META_CLIENT_ID', 'missing'),
+      clientSecret: configOr(config, 'META_CLIENT_SECRET', 'missing'),
+      callbackURL: configOr(config, 'META_CALLBACK_URL', 'http://localhost:3000/auth/meta/callback'),
       profileFields: ['id', 'displayName', 'emails', 'photos'],
       scope: ['email', 'public_profile'],
     });

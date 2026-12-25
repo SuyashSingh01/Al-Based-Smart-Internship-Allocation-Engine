@@ -38,5 +38,6 @@ export class CreateCompanyInput {
   ownerUserId?: string;
 }
 
+/** Every field optional, with no defaults, so omitted fields stay unchanged. */
 @InputType()
-export class UpdateCompanyInput extends PartialType(CreateCompanyInput) {}
+export class UpdateCompanyInput extends PartialType(CreateCompanyInput, { omitDefaultValues: true }) {}

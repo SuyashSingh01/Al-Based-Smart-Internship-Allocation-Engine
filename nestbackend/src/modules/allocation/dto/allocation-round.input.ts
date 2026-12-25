@@ -55,6 +55,12 @@ export class StartAllocationRoundInput {
   @Max(1)
   minScoreThreshold: number;
 
+  /** Reservation policy (quotas) to apply. Omit for none. */
+  @Field(() => ID, { nullable: true })
+  @IsOptional()
+  @IsUUID()
+  policyId?: string;
+
   /** How many of each student's top-ranked internships the solver may choose from. */
   @Field(() => Int, { defaultValue: 20 })
   @IsInt()

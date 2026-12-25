@@ -1,5 +1,15 @@
 import { Field, Float, ID, Int, ObjectType, registerEnumType } from '@nestjs/graphql';
-import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  Index,
+  JoinColumn,
+  ManyToOne,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
+import { AllocationPolicy } from './allocation-policy.entity';
 
 /**
  * Lifecycle of an allocation round:
@@ -22,6 +32,25 @@ export enum AllocationRoundStatus {
 }
 
 registerEnumType(AllocationRoundStatus, { name: 'AllocationRoundStatus' });
+
+/** How one reserved group fared against its quota in a run. */
+@ObjectType()
+export class QuotaOutcome {
+  @Field()
+  group: string;
+
+  @Field(() => Float)
+  share: number;
+
+  @Field(() => Int, { description: 'Minimum placements wanted: floor(share × the most placements the round could make).' })
+  target: number;
+
+  @Field(() => Int)
+  allocated: number;
+
+  @Field(() => Int, { description: 'Placements short of the target; > 0 only when too few of the group could be placed.' })
+  shortfall: number;
+}
 
 /** Outcome of a completed run. Stored as JSON on the round. */
 @ObjectType()
@@ -67,6 +96,9 @@ export class AllocationSummary {
 
   @Field(() => Int)
   solverMilliseconds: number;
+
+  @Field(() => [QuotaOutcome], { nullable: true, description: 'Set when the round ran with a reservation policy.' })
+  quotas?: QuotaOutcome[];
 }
 
 @ObjectType()
@@ -98,6 +130,16 @@ export class AllocationRound {
   @Field(() => Int, { description: 'How many of each student’s top-ranked internships the solver may use.' })
   @Column({ type: 'int' })
   preferencesPerStudent: number;
+
+  /** Reservation policy the round runs with; none means no quotas. */
+  @Field({ nullable: true })
+  @Column({ type: 'uuid', nullable: true })
+  policyId?: string;
+
+  @Field(() => AllocationPolicy, { nullable: true })
+  @ManyToOne(() => AllocationPolicy, { nullable: true, onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'policyId' })
+  policy?: AllocationPolicy;
 
   // ---- Snapshot of who and what is in the round (not exposed: can be thousands of ids) ----
 

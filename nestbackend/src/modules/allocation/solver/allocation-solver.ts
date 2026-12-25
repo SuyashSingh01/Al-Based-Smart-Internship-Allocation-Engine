@@ -3,7 +3,12 @@
  *
  * Objective, in priority order:
  *   1. place as many students as possible;
- *   2. among assignments that do, maximise the total match score.
+ *   2. meet group minimums (reservation quotas) as far as possible;
+ *   3. maximise the total match score.
+ *
+ * Goals 1 and 2 never conflict: students who can all be seated together can
+ * always be extended to a maximum placement (seatable sets form a matroid).
+ * So quotas change *who* is placed, never *how many*.
  *
  * Only candidate pairs are allowed (the ML service's eligible, above-threshold,
  * top-K internships for each student), so maximising placements never puts a
@@ -25,6 +30,15 @@
  * one of them can have the seat. Minimum total cost therefore means: fewest
  * unplaced students first, then highest total score.
  *
+ * Group minimums: a student in a reserved group g leaves through g's exit node
+ * instead of going straight to the sink. With n members and a minimum of L,
+ * the first n − L exits are free and each one beyond that costs SHORTFALL
+ * (also larger than any score difference). So every exit beyond n − L means
+ * one placement short of the minimum, and the solver avoids it whenever seats allow.
+ *
+ *   student(g) ──(1, UNPLACED)──► exit_g ──(n − L, 0)──────────► sink
+ *                                       └──(L, SHORTFALL)───────► sink
+ *
  * Each search only explores nodes cheaper than the path it finds, so a student
  * whose top choice still has a free seat costs O(K). The worst case is a
  * saturated pool, where unplaced students explore their connected component.
@@ -35,6 +49,18 @@ export interface CandidatePair {
   studentId: string;
   internshipId: string;
   score: number;
+}
+
+/**
+ * Minimum placements per group (reservation quotas). Groups must not overlap:
+ * each student belongs to at most one. Minimums are soft: met whenever enough
+ * of the group's students can be placed, never by leaving anyone else unplaced.
+ */
+export interface GroupMinimums {
+  /** Group of each student. Students not listed belong to no reserved group. */
+  groupOf: ReadonlyMap<string, string>;
+  /** Minimum number of placements wanted per group. */
+  minimum: ReadonlyMap<string, number>;
 }
 
 export interface AllocationSolution {
@@ -50,8 +76,33 @@ const SCORE_SCALE = 10_000;
 export function solveAllocation(
   pairs: readonly CandidatePair[],
   seats: ReadonlyMap<string, number>,
+  groups?: GroupMinimums,
 ): AllocationSolution {
-  // ---- Normalise input: keep usable pairs, best score per pair, stable order ----
+  const usable = normalisePairs(pairs, seats);
+  if (!usable.length) return { assignments: new Map(), totalScore: 0 };
+
+  const network = buildNetwork(usable, seats, groups);
+  // Add students one at a time along cheapest augmenting paths.
+  const search = new ShortestPathSearch(network.graph);
+  for (let u = 0; u < network.studentCount; u++) search.augment(u, network.sink);
+
+  return readSolution(network);
+}
+
+// ----------------------------------------------------------------------------
+// Building and reading the network
+// ----------------------------------------------------------------------------
+
+interface FlowNetwork {
+  graph: ResidualGraph;
+  sink: number;
+  /** Students are nodes 0 … studentCount − 1. */
+  studentCount: number;
+  pairEdges: Array<{ edge: number; pair: CandidatePair }>;
+}
+
+/** Pairs whose internship has seats and whose score is a number, best score per pair, in a stable order. */
+function normalisePairs(pairs: readonly CandidatePair[], seats: ReadonlyMap<string, number>): CandidatePair[] {
   const best = new Map<string, CandidatePair>();
   for (const p of pairs) {
     if ((seats.get(p.internshipId) ?? 0) <= 0 || !Number.isFinite(p.score)) continue;
@@ -59,47 +110,92 @@ export function solveAllocation(
     const prev = best.get(key);
     if (!prev || p.score > prev.score) best.set(key, p);
   }
-  const usable = [...best.values()].sort(
+  return [...best.values()].sort(
     (a, b) => cmp(a.studentId, b.studentId) || b.score - a.score || cmp(a.internshipId, b.internshipId),
   );
+}
 
+/**
+ * The network from the header. Node layout:
+ * [students] [internships] [sink] [one exit node per reserved group].
+ */
+function buildNetwork(
+  usable: CandidatePair[],
+  seats: ReadonlyMap<string, number>,
+  groups?: GroupMinimums,
+): FlowNetwork {
   const studentIds = unique(usable.map((p) => p.studentId));
   const internshipIds = unique(usable.map((p) => p.internshipId));
-  if (!studentIds.length) return { assignments: new Map(), totalScore: 0 };
+  const studentCount = studentIds.length;
+  const studentIndex = indexBy(studentIds, 0);
+  const internshipIndex = indexBy(internshipIds, studentCount);
+  const sink = studentCount + internshipIds.length;
+  const exits = groupExits(studentIds, groups, sink + 1);
 
-  const S = studentIds.length;
-  const studentIndex = new Map(studentIds.map((id, i) => [id, i]));
-  const internshipIndex = new Map(internshipIds.map((id, i) => [id, S + i]));
-  const sink = S + internshipIds.length;
+  // Any real assignment costs at most SCALE per student, so both of these beat
+  // any possible gain in total score. Placements and quotas never trade off
+  // against each other (see the header), so they can share a magnitude.
+  const unplacedCost = studentCount * SCORE_SCALE + 1;
+  const shortfallCost = studentCount * SCORE_SCALE + 1;
 
-  // Any real assignment costs at most SCALE per student, so this beats any
-  // possible gain in total score: one more placement always wins.
-  const UNPLACED_COST = S * SCORE_SCALE + 1;
-
-  const g = new ResidualGraph(sink + 1);
-  const pairEdges: Array<{ edge: number; pair: CandidatePair }> = [];
-  for (const p of usable) {
-    const u = studentIndex.get(p.studentId)!;
-    const v = internshipIndex.get(p.internshipId)!;
-    const score = Math.min(1, Math.max(0, p.score));
-    pairEdges.push({ edge: g.addEdge(u, v, 1, SCORE_SCALE - Math.round(score * SCORE_SCALE)), pair: p });
+  const graph = new ResidualGraph(sink + 1 + exits.length);
+  const pairEdges = usable.map((pair) => ({
+    pair,
+    edge: graph.addEdge(studentIndex.get(pair.studentId)!, internshipIndex.get(pair.internshipId)!, 1, matchCost(pair.score)),
+  }));
+  for (const [id, node] of internshipIndex) graph.addEdge(node, sink, seats.get(id)!, 0);
+  studentIds.forEach((id, u) => {
+    const exit = exits.find((x) => x.studentIds.has(id));
+    graph.addEdge(u, exit?.node ?? sink, 1, unplacedCost);
+  });
+  for (const { node, studentIds: members, target } of exits) {
+    if (members.size > target) graph.addEdge(node, sink, members.size - target, 0);
+    if (target > 0) graph.addEdge(node, sink, target, shortfallCost);
   }
-  for (const [id, v] of internshipIndex) g.addEdge(v, sink, seats.get(id)!, 0);
-  for (let u = 0; u < S; u++) g.addEdge(u, sink, 1, UNPLACED_COST);
+  return { graph, sink, studentCount, pairEdges };
+}
 
-  // ---- Add students one at a time along cheapest augmenting paths ----
-  const search = new ShortestPathSearch(g);
-  for (let u = 0; u < S; u++) search.augment(u, sink);
+interface GroupExit {
+  node: number;
+  studentIds: Set<string>;
+  /** The group's minimum, capped at its number of students here. */
+  target: number;
+}
 
+/** One exit node per reserved group (minimum > 0) that has students in this problem. */
+function groupExits(studentIds: string[], groups: GroupMinimums | undefined, firstNode: number): GroupExit[] {
+  if (!groups) return [];
+  const byGroup = new Map<string, Set<string>>();
+  for (const id of studentIds) {
+    const group = groups.groupOf.get(id);
+    if (group === undefined || (groups.minimum.get(group) ?? 0) <= 0) continue;
+    byGroup.set(group, (byGroup.get(group) ?? new Set()).add(id));
+  }
+  return [...byGroup.keys()].sort(cmp).map((group, i) => {
+    const members = byGroup.get(group)!;
+    return { node: firstNode + i, studentIds: members, target: Math.min(members.size, Math.floor(groups.minimum.get(group)!)) };
+  });
+}
+
+/** Cost of a placement: 0 for a perfect match, SCALE for a zero score. */
+function matchCost(score: number): number {
+  return SCORE_SCALE - Math.round(Math.min(1, Math.max(0, score)) * SCORE_SCALE);
+}
+
+function readSolution({ graph, pairEdges }: FlowNetwork): AllocationSolution {
   const assignments = new Map<string, string>();
   let totalScore = 0;
   for (const { edge, pair } of pairEdges) {
-    if (g.flowOn(edge) > 0) {
+    if (graph.flowOn(edge) > 0) {
       assignments.set(pair.studentId, pair.internshipId);
       totalScore += pair.score;
     }
   }
   return { assignments, totalScore };
+}
+
+function indexBy(ids: string[], offset: number): Map<string, number> {
+  return new Map(ids.map((id, i) => [id, offset + i]));
 }
 
 // ----------------------------------------------------------------------------

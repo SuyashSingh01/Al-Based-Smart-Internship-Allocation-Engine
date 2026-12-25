@@ -99,5 +99,6 @@ export class CreateInternshipInput {
   isActive?: boolean;
 }
 
+/** Every field optional, with no defaults, so omitted fields (e.g. capacity) stay unchanged. */
 @InputType()
-export class UpdateInternshipInput extends PartialType(CreateInternshipInput) {}
+export class UpdateInternshipInput extends PartialType(CreateInternshipInput, { omitDefaultValues: true }) {}

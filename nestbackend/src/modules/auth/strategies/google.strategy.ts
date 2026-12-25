@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { Profile, Strategy, VerifyCallback } from 'passport-google-oauth20';
+import { configOr } from '../../../common/config/config-or';
 
 import { AuthProvider } from '../enums/auth-provider.enum';
 import { OAuthProfile } from '../interfaces/oauth-profile.interface';
@@ -12,12 +13,9 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
 
   constructor(config: ConfigService) {
     super({
-      clientID: config.get<string>('GOOGLE_CLIENT_ID', 'missing'),
-      clientSecret: config.get<string>('GOOGLE_CLIENT_SECRET', 'missing'),
-      callbackURL: config.get<string>(
-        'GOOGLE_CALLBACK_URL',
-        'http://localhost:3000/auth/google/callback',
-      ),
+      clientID: configOr(config, 'GOOGLE_CLIENT_ID', 'missing'),
+      clientSecret: configOr(config, 'GOOGLE_CLIENT_SECRET', 'missing'),
+      callbackURL: configOr(config, 'GOOGLE_CALLBACK_URL', 'http://localhost:3000/auth/google/callback'),
       scope: ['email', 'profile'],
     });
   }

@@ -1,4 +1,4 @@
-import { CandidatePair, solveAllocation } from './allocation-solver';
+import { CandidatePair, GroupMinimums, solveAllocation } from './allocation-solver';
 
 const pair = (studentId: string, internshipId: string, score: number): CandidatePair => ({
   studentId,
@@ -89,6 +89,65 @@ describe('solveAllocation', () => {
       expect(got.totalScore).toBeCloseTo(want.total, 9);
     }
   });
+
+  describe('group minimums (quotas)', () => {
+    const quota = (groupOf: Record<string, string>, minimum: Record<string, number>): GroupMinimums => ({
+      groupOf: new Map(Object.entries(groupOf)),
+      minimum: new Map(Object.entries(minimum)),
+    });
+
+    it('gives a reserved seat to the group even over a higher score', () => {
+      const pairs = [pair('a', 'X', 0.9), pair('b', 'X', 0.6)];
+      expect(solveAllocation(pairs, seats({ X: 1 })).assignments.get('a')).toBe('X');
+      const withQuota = solveAllocation(pairs, seats({ X: 1 }), quota({ b: 'SC' }, { SC: 1 }));
+      expect(Object.fromEntries(withQuota.assignments)).toEqual({ b: 'X' });
+    });
+
+    it('only uses the quota up to the minimum, then goes back to score order', () => {
+      const pairs = [pair('a', 'X', 0.9), pair('b', 'X', 0.6), pair('c', 'X', 0.5), pair('d', 'X', 0.8)];
+      const { assignments } = solveAllocation(pairs, seats({ X: 2 }), quota({ b: 'SC', c: 'SC' }, { SC: 1 }));
+      // One SC seat (b, the better SC student), the other seat by score (a).
+      expect([...assignments.keys()].sort()).toEqual(['a', 'b']);
+    });
+
+    it('never leaves a seat empty to protect a quota it cannot meet', () => {
+      const pairs = [pair('a', 'X', 0.9), pair('b', 'FULL', 0.9)];
+      const { assignments } = solveAllocation(pairs, seats({ X: 1, FULL: 0 }), quota({ b: 'SC' }, { SC: 1 }));
+      expect(Object.fromEntries(assignments)).toEqual({ a: 'X' });
+    });
+
+    it('never places fewer students because of a quota', () => {
+      // Seating the SC student on X would strand c, whose only option is X; Y keeps both placed.
+      const pairs = [pair('b', 'X', 0.4), pair('b', 'Y', 0.35), pair('c', 'X', 0.9), pair('a', 'Y', 0.8)];
+      const { assignments } = solveAllocation(pairs, seats({ X: 1, Y: 1 }), quota({ b: 'SC' }, { SC: 1 }));
+      expect(assignments.size).toBe(2);
+      expect(assignments.get('b')).toBe('Y'); // quota met without losing a placement
+      expect(assignments.get('c')).toBe('X');
+    });
+
+    it('matches exhaustive search: most placed, then smallest shortfall, then best score', () => {
+      const rng = mulberry32(2027);
+      for (let trial = 0; trial < 300; trial++) {
+        const students = 1 + Math.floor(rng() * 6);
+        const internships = 1 + Math.floor(rng() * 4);
+        const { pairs, seats: cap } = randomInstance(rng, students, internships, 3);
+        const groupOf: Record<string, string> = {};
+        for (let s = 0; s < students; s++) {
+          const r = rng();
+          if (r < 0.35) groupOf[`s${s}`] = 'A';
+          else if (r < 0.6) groupOf[`s${s}`] = 'B';
+        }
+        const groups = quota(groupOf, { A: Math.floor(rng() * 4), B: Math.floor(rng() * 3) });
+
+        const got = solveAllocation(pairs, cap, groups);
+        const want = bruteForce(pairs, cap, groups);
+
+        expect(got.assignments.size).toBe(want.placed);
+        expect(shortfall(got.assignments, pairs, groups)).toBe(want.shortfall);
+        expect(got.totalScore).toBeCloseTo(want.total, 9);
+      }
+    });
+  });
 });
 
 // ----------------------------------------------------------------------------
@@ -127,30 +186,56 @@ function randomInstance(rng: () => number, students: number, internships: number
   return { pairs, seats: cap };
 }
 
-/** Try every assignment (each student: unplaced or one of their candidates). */
-function bruteForce(pairs: CandidatePair[], cap: ReadonlyMap<string, number>) {
+/**
+ * Placements a group is short of its minimum. Counted over the students that
+ * appear in `pairs`; any constant offset versus the solver's own count cancels
+ * out when comparing optima.
+ */
+function shortfall(assignments: ReadonlyMap<string, string>, pairs: CandidatePair[], groups?: GroupMinimums): number {
+  if (!groups) return 0;
+  const students = new Set(pairs.map((p) => p.studentId));
+  let total = 0;
+  for (const [group, min] of groups.minimum) {
+    const members = [...students].filter((s) => groups.groupOf.get(s) === group);
+    const placed = members.filter((s) => assignments.has(s)).length;
+    total += Math.max(0, Math.min(min, members.length) - placed);
+  }
+  return total;
+}
+
+/** Try every assignment (each student: unplaced or one of their candidates); rank lexicographically. */
+function bruteForce(pairs: CandidatePair[], cap: ReadonlyMap<string, number>, groups?: GroupMinimums) {
   const byStudent = new Map<string, CandidatePair[]>();
   for (const p of pairs) byStudent.set(p.studentId, [...(byStudent.get(p.studentId) ?? []), p]);
   const students = [...byStudent.keys()];
   const used = new Map<string, number>();
-  let best = { placed: 0, total: 0 };
+  const chosen = new Map<string, string>();
+  let best = { placed: 0, shortfall: Infinity, total: 0 };
 
-  const visit = (k: number, placed: number, total: number) => {
+  const better = (c: typeof best) =>
+    c.placed !== best.placed
+      ? c.placed > best.placed
+      : c.shortfall !== best.shortfall
+        ? c.shortfall < best.shortfall
+        : c.total > best.total + 1e-12;
+
+  const visit = (k: number, total: number) => {
     if (k === students.length) {
-      if (placed > best.placed || (placed === best.placed && total > best.total + 1e-12)) {
-        best = { placed, total };
-      }
+      const candidate = { placed: chosen.size, shortfall: shortfall(chosen, pairs, groups), total };
+      if (better(candidate)) best = candidate;
       return;
     }
-    visit(k + 1, placed, total);
+    visit(k + 1, total);
     for (const p of byStudent.get(students[k])!) {
       const n = used.get(p.internshipId) ?? 0;
       if (n >= (cap.get(p.internshipId) ?? 0)) continue;
       used.set(p.internshipId, n + 1);
-      visit(k + 1, placed + 1, total + p.score);
+      chosen.set(p.studentId, p.internshipId);
+      visit(k + 1, total + p.score);
+      chosen.delete(p.studentId);
       used.set(p.internshipId, n);
     }
   };
-  visit(0, 0, 0);
+  visit(0, 0);
   return best;
 }

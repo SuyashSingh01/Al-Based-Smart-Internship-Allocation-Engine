@@ -3,6 +3,7 @@ import { Queue, UnrecoverableError } from 'bullmq';
 import { DataSource, Repository } from 'typeorm';
 import { AllocationService } from './allocation.service';
 import { AllocationQueries } from './allocation.queries';
+import { AllocationPolicyService } from './allocation-policy.service';
 import { AllocationRound, AllocationRoundStatus } from './entities/allocation-round.entity';
 import { Allocation, AllocationStatus } from './entities/allocation.entity';
 import { AllocationJobData } from './allocation.constants';
@@ -62,6 +63,7 @@ describe('AllocationService', () => {
   };
   const dataSource = { transaction: jest.fn((cb: (m: typeof mgr) => unknown) => cb(mgr)) };
   const queries = { findAllocatableStudentIds: jest.fn(), heldSeats: jest.fn() };
+  const policies = { findOne: jest.fn() };
   const students = { findByIds: jest.fn(), requireOwnProfile: jest.fn() };
   const internships = { findByIds: jest.fn(), findEligibleForMatching: jest.fn() };
   const matching = {
@@ -80,6 +82,7 @@ describe('AllocationService', () => {
       allocations as unknown as Repository<Allocation>,
       dataSource as unknown as DataSource,
       queries as unknown as AllocationQueries,
+      policies as unknown as AllocationPolicyService,
       students as unknown as StudentsService,
       internships as unknown as InternshipsService,
       matching as unknown as MatchingService,
@@ -168,7 +171,9 @@ describe('AllocationService', () => {
     beforeEach(() => {
       rounds.update.mockResolvedValue({ affected: 1 });
       rounds.createQueryBuilder.mockReturnValue({
-        addSelect: () => ({ where: () => ({ getOneOrFail: () => Promise.resolve(roundRow) }) }),
+        addSelect: () => ({
+          leftJoinAndSelect: () => ({ where: () => ({ getOneOrFail: () => Promise.resolve(roundRow) }) }),
+        }),
       });
       students.findByIds.mockResolvedValue([student('s1'), student('s2', { socialCategory: SocialCategory.SC }), student('s3'), student('s4')]);
       internships.findByIds.mockResolvedValue([internship('X'), internship('Y')]);

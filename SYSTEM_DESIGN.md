@@ -106,7 +106,7 @@ Add three things to the 30-second version:
 | Quality | Target | How it's met |
 |---|---|---|
 | **Correctness** | No internship ever overfilled; no duplicate applications | Row locks in transactions; unique database constraints (§10) |
-| **Fairness** | Under-represented students are not disadvantaged | Diversity factor in scoring; fairness counts in every round summary. Quotas: 🔜 B1 |
+| **Fairness** | Under-represented students are not disadvantaged, and this can be shown | Diversity factor in scoring; **reservation quotas** inside the solver ✅; a **fairness report** per round (selection rates, four-fifths rule) ✅ |
 | **Explainability** | Every score and every unplaced student has a reason | Per-factor explanations; a reason on every allocation row |
 | **Availability** | An ML outage must not take down the API | Circuit breaker, retries, timeouts; ML failures only affect matching |
 | **Responsiveness** | API calls return quickly even when work is heavy | Heavy work goes to a queue; the API returns a job ID immediately |
@@ -327,6 +327,13 @@ PENDING / RUNNING / COMPLETED / FAILED ──► CANCELLED
   - only one round can be pending or running at a time;
   - at most 5,000 students and 1,000 internships per round;
   - if more are waiting, the round is *refused* rather than silently dropping anyone.
+- **Reservation quotas ✅.** A round can run with a *policy* that reserves a minimum share of placements for groups. Examples: SC 15%, ST 7.5%, OBC 27%, EWS 10% by social category; or RURAL and ASPIRATIONAL by district.
+  - **Immutable:** policies can't be edited, only replaced, so a round can always be explained by the exact rules it used.
+  - **Enforced inside the solver**, not bolted on afterwards (§9.8).
+  - **The quota changes *who* is placed, never *how many*.** An unmet quota is reported, never forced by leaving a seat empty.
+- **Fairness report ✅.** Per round, broken down by social category and district type: selection rate, share of placements, and impact ratio against the best-off group. It flags groups below the **four-fifths rule** (0.8) and unmet quotas.
+  - **Snapshot:** each result row stores the student's groups *as they were at run time*, so later profile edits can't rewrite history.
+- **One definition of "group":** `common/fairness/student-groups.ts` defines the groups, what can be reserved, and who counts as under-represented. Scoring stats, quotas and the report all import it, so the definitions can't drift apart.
 
 ### 6.8 Asynchronous processing: BullMQ on Redis ✅
 
@@ -414,7 +421,9 @@ PENDING / RUNNING / COMPLETED / FAILED ──► CANCELLED
              ▼ 0..1                                 │
             MatchScore (student, internship) ───────┘   8 factor scores + explanation (JSONB)
 
- AllocationRound 1───* Allocation (round, student → internship?, status, score, rank, reason)
+ AllocationPolicy (immutable: dimension + reserved shares) 1───* AllocationRound
+ AllocationRound 1───* Allocation (round, student → internship?, status, score, rank, reason,
+                                   snapshot of socialCategory + districtType)
  MatchingJob (batch job state, progress, result JSONB)
 ```
 
@@ -589,6 +598,30 @@ Analogy: seating guests at a wedding. When a new guest arrives, you find the che
 
 "Placements first" can give a high scorer their second choice so that someone else gets a seat at all. That's a *policy* choice, and it's documented as one. A different scheme might prefer "maximise total score only". Switching is a small change to the solver: lower the cost of the "unplaced" exit.
 
+### 9.8 Quotas: the same solver, one extra node per group
+
+**Goal:** "at least *L* placements for SC students", without hurting anything else more than necessary.
+
+**Model.** Students of a reserved group don't exit straight to the sink. Their "unplaced" exits go through a group node:
+
+```
+ student (SC) ──(1, UNPLACED)──► SC-exit ──(n − L, cost 0)──────────► SINK
+                                         └──(L, cost SHORTFALL)──────► SINK
+```
+
+- With *n* SC students and a target of *L*, the first *n − L* SC students left unplaced are free.
+- Every one beyond that means the quota is short by one, and costs a large SHORTFALL penalty.
+- So the solver places SC students *up to L* whenever seats allow, and no further than that. Quotas are minimums, not caps: SC students can still win open seats on merit.
+- All costs stay non-negative and every student can still be routed, so the fast one-student-at-a-time method stays **exact**.
+
+**Why quotas never reduce the number placed (the key insight).** Sets of students that can all be seated together form what mathematicians call a **matroid**. Its useful property: any such set can be *extended* to a maximum one. So take the best group of reserved students that fits; it can always grow into a full maximum placement. "Most students placed" and "quotas met as far as possible" never fight. The quota only changes *who* fills the seats.
+
+**Targets.** target = floor(share × the most placements the round can make), where the most placements = min(seats, students with at least one candidate). Example: 15% of 200 → 30. *A small epsilon stops float error: 0.29 × 100 = 28.999…, which must count as 29.*
+
+**Why only one attribute per policy.** Social category splits students into separate groups, and so does district type. That is what lets each group have its own exit node. Quotas on *both at once* overlap: one student counts towards two quotas. That breaks the pure network structure and needs integer programming (for example OR-Tools). That's the planned path for horizontal reservation (women, PwD).
+
+**Verified:** brute force on 300 more random instances, compared by most placed, then smallest shortfall, then highest score. **Measured:** 5,000 students with four reserved groups and scarce seats take 357 ms (K = 20) or 730 ms (K = 50). Every quota is met exactly and every seat filled.
+
 ---
 
 ## 10. Correctness guarantees
@@ -604,6 +637,10 @@ Analogy: seating guests at a wedding. When a new guest arrives, you find the che
 | A round can't be published twice | Lock the round row; publish only from `COMPLETED` |
 | Two rounds never hand out the same seat | Only one active round, and published allocations hold seats until decided |
 | Students never see provisional results | `myAllocations` returns only `PUBLISHED` rows |
+| Quotas never reduce the number of students placed | Matroid property (§9.8); verified by brute force |
+| A round's results can always be explained by its rules | Policies are immutable; the round stores which policy it used |
+| Past fairness reports don't change when profiles change | Each result row snapshots the student's category and district |
+| A field left out of an update stays unchanged | Update inputs drop the create inputs' defaults (`PartialType(…, { omitDefaultValues: true })`) |
 
 **Honest edge:** "only one active round" is checked in code, not enforced by a database constraint. Two admins clicking at the same millisecond could both pass the check. Fix: a partial unique index, or a Redis lock. 🔜
 
@@ -677,6 +714,10 @@ Analogy: seating guests at a wedding. When a new guest arrives, you find the che
 | Placements first, then score | Score only | Fits the scheme's goal of reaching more youth | High scorers sometimes get a 2nd choice |
 | Human review before publish | Auto-publish | Policy outcomes are reviewable | An extra admin step |
 | Reuse `MATCHED` status for allocations | A new `OFFERED` status | Ship sooner; no migration of the state machine | Soft seat holds until A2 |
+| Quotas inside the min-cost-flow solver | Post-process swaps; an ILP solver | Exact, fast, no new dependency; provably keeps placements maximal | One attribute per policy (overlapping groups need ILP) |
+| Quotas as *minimums* with reported shortfall | Hard quotas that leave seats empty | Never waste a seat; shortfalls stay visible | A quota can go unmet when too few students are eligible |
+| Immutable policies | Editable policies | Every round is auditable against exact rules | More policy records over time |
+| Snapshot groups on result rows | Join to live student data | Reports can't be rewritten by later edits | A little duplicated data |
 | Workers inside the API process | Separate workers | Simple and cheap at current scale | Shares CPU with the API |
 
 ---
@@ -694,8 +735,8 @@ Be upfront. "Here's what I'd do next" is a strong answer.
 | Sensitive student data visible to companies | **A6:** field-level protection, consent, export and delete (India's DPDP Act 2023) |
 | Schema auto-sync instead of migrations | **A7:** TypeORM migrations |
 | Ranker trained on synthetic data | **C1:** retrain on real outcomes (applications, accepts, completions) |
-| Diversity is a bonus, not a quota | **B1:** reservation quotas as hard limits in the solver |
-| Update inputs reset left-out fields to their defaults (an existing bug) | Small fix: stop update inputs inheriting create defaults |
+| Quotas cover one attribute at a time; no gender or PwD fields | Overlapping (horizontal) reservation through an ILP solver |
+| Fairness report is per round only | Trends across rounds and cycles (C12 analytics) |
 | Web frontend is a static mock | Out of scope: this project focuses on the backend |
 
 **Careful in interviews:** the README claims numbers such as "~1000 matches/second" and "<100 ms per student" that were never measured. Don't quote them. Quote the measured numbers in §19.
@@ -716,13 +757,18 @@ Use STAR (Situation, Task, Action, Result). These are based on real decisions in
 - **S:** The allocation feature had 40+ passing unit tests.
 - **T:** Prove it works in the real system.
 - **A:** I ran the full stack on real Postgres and Redis. Startup crashed: GraphQL couldn't infer a type from a `string | null` field, which unit tests with mocks never exercise. The same run surfaced an existing bug: update inputs inherited create-time defaults, so updating a student's skills silently reset their social category to GENERAL. That would quietly corrupt the fairness data.
-- **R:** I fixed the crash and documented the data bug with a fix. The end-to-end run then passed all 29 checks.
+- **R:** I fixed the crash, then fixed the data bug before building quotas on top of that data (update inputs no longer inherit defaults). The end-to-end runs now check both.
 
 **Invent and Simplify: "the solver"**
 - **S:** A generic min-cost-flow approach was correct but projected to be slow at 5,000 students.
 - **T:** Find an exact method that's fast enough.
 - **A:** I reframed it as adding students one at a time (Hungarian-style), with an "unplaced" exit edge whose cost makes "place more students" automatically dominate. Each search stops early.
 - **R:** Exact results, under 1 second for 5,000 students, and no heavy solver dependency.
+
+**Think Big / Invent and Simplify: "quotas without a new solver"**
+- **S:** Reservation quotas usually mean bringing in an integer-programming solver.
+- **A:** I noticed social categories split students into separate groups, so each group can have its own exit node with a free part and a penalty part. The same fast, exact solver then enforces quotas. A matroid argument shows quotas can never reduce the number of students placed.
+- **R:** Quotas met exactly in 357 ms for 5,000 students, with no new dependency, and verified by brute force.
 
 **Are Right, A Lot / Insist on the Highest Standards: "prove the optimiser"**
 - **A:** Compared the solver against brute force on 300 random instances, with ties forced on purpose. Added determinism tests.
@@ -779,7 +825,18 @@ A: Three roles with different data needs, a typed schema, one round trip. REST i
 A: Seat correctness needs multi-row transactions, constraints and row locks. At national scale I'd partition by cycle and region. A key-value store would push consistency logic into application code.
 
 **Q: How do you ensure fairness?**
-A: A diversity factor in scoring, and fairness counts (under-represented students considered and placed) in every round summary. Next: hard reservation quotas in the solver (B1) and a fairness report with selection-rate ratios (B2).
+A: Three layers:
+1. a diversity factor in the ML score;
+2. **reservation quotas** enforced inside the solver, with immutable, auditable policies;
+3. a **fairness report** per round: selection rate per group, impact ratio against the best-off group, and flags for groups below the four-fifths rule or unmet quotas.
+
+The report uses snapshots, so later profile edits can't rewrite it.
+
+**Q: Don't quotas cost you placements?**
+A: No, provably. Sets of students that can be seated together form a matroid, and any such set extends to a maximum one. So meeting quotas and placing the most students never conflict. The quota only changes who fills the seats. If a quota can't be met (too few eligible students), it's reported as a shortfall; seats are never left empty.
+
+**Q: Why not quotas on caste and gender at the same time?**
+A: Each attribute splits students into separate groups, which fits the flow network. Two attributes overlap (one student counts towards both quotas), which needs integer programming. That's the plan for horizontal reservation.
 
 **Q: How do you explain a decision to a student?**
 A: Each match has per-factor reasons. Each allocation row has its score, its preference rank and, if unplaced, the reason ("no eligible internship above the minimum score", or "seats went to other students").
@@ -829,6 +886,11 @@ A: The ranker was trained on synthetic data, so match quality is unproven on rea
 | **BullMQ** | A Node.js job queue built on Redis |
 | **Liveness / readiness** | "Is the process alive?" vs "Can it serve traffic right now?" |
 | **OpenTelemetry** | An open standard for traces, metrics and logs across services |
+| **Selection rate** | Share of a group's students who got a seat |
+| **Impact ratio** | A group's selection rate ÷ the best-off group's (1 = parity) |
+| **Four-fifths rule** | A fair-hiring audit rule: an impact ratio below 0.8 suggests adverse impact |
+| **Matroid** | A structure where any valid set can be grown into a maximum one. Here: sets of students that can all be seated. |
+| **Vertical / horizontal reservation** | Vertical: separate quotas per social category. Horizontal: overlapping quotas (women, PwD) that apply within each category. |
 
 ---
 
@@ -847,8 +909,10 @@ A: The ranker was trained on synthetic data, so match quality is unproven on rea
 | ML client | 10 s timeout; 2 retries with backoff + jitter; breaker opens after 5 failures, for 30 s |
 | Batch matching | ≤1,000 students per job; 4 ranked in parallel per job; worker concurrency 2; 3 attempts |
 | Allocation round | ≤5,000 students and ≤1,000 internships; K = 20 (1–50); minimum score 0.3; 3 attempts; one active round |
-| Solver (measured) | 52 ms to 632 ms for 5,000 students |
-| Solver verification | Matches brute force on 300 random instances |
-| Tests | 133 backend unit tests (19 suites) · 14 ML tests · 29-check end-to-end run |
+| Solver (measured) | 52 ms to 632 ms for 5,000 students; 357 ms to 730 ms with four quotas |
+| Solver verification | Matches brute force on 300 random instances, plus 300 more with quotas |
+| Quota target | floor(share × min(seats, students with a candidate)) |
+| Fairness flag | Impact ratio < 0.8 (groups of at least 5 students), or an unmet quota |
+| Tests | 138 backend unit tests (19 suites) · 14 ML tests · end-to-end runs: 29 checks (rounds) + 28 checks (quotas and fairness) |
 | Stats cache | 30 s |
 | User cache | 5 min |

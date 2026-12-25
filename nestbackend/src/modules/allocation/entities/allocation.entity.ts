@@ -12,6 +12,7 @@ import {
 import { Student } from '../../students/entities/student.entity';
 import { Internship } from '../../internships/entities/internship.entity';
 import { AllocationRound } from './allocation-round.entity';
+import { DistrictType, SocialCategory } from '../../../enums/student.enums';
 
 /**
  * ALLOCATED / UNALLOCATED are written when a run completes. Publishing turns
@@ -78,6 +79,16 @@ export class Allocation {
   @Field(() => Int, { nullable: true })
   @Column({ type: 'int', nullable: true })
   preferenceRank?: number;
+
+  // Snapshot of the student's groups when the round ran, so fairness reports
+  // stay correct even if the profile changes later.
+  @Field(() => SocialCategory, { nullable: true })
+  @Column({ type: 'enum', enum: SocialCategory, nullable: true })
+  socialCategory?: SocialCategory;
+
+  @Field(() => DistrictType, { nullable: true })
+  @Column({ type: 'enum', enum: DistrictType, nullable: true })
+  districtType?: DistrictType;
 
   /** How many eligible internships the student was ranked against. */
   @Field(() => Int)

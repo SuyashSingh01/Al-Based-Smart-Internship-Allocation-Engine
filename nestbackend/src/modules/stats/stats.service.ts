@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CacheService } from '../../common/cache/cache.service';
 import type { PlatformStats } from './stats.resolver';
+import { UNDERREPRESENTED_CATEGORIES, UNDERREPRESENTED_DISTRICTS } from '../../common/fairness/student-groups';
 
 /**
  * Admin dashboard aggregates. All counting happens in Postgres; the result is
@@ -22,7 +23,7 @@ export class StatsService {
   }
 
   private async compute(): Promise<PlatformStats> {
-    const q = <T>(sql: string) => this.dataSource.query(sql) as Promise<T>;
+    const q = <T>(sql: string, params?: unknown[]) => this.dataSource.query<T>(sql, params);
 
     const [[counts], byStatus, bySector, [diversity]] = await Promise.all([
       q<Array<Record<string, string | null>>>(`
@@ -44,13 +45,17 @@ export class StatsService {
       q<Array<{ key: string; count: string }>>(
         `SELECT sector AS key, COUNT(*) AS count FROM internships GROUP BY sector ORDER BY count DESC LIMIT 10`,
       ),
-      q<Array<{ count: string }>>(`
+      // Same "under-represented" definition as allocation summaries and fairness reports.
+      q<Array<{ count: string }>>(
+        `
         SELECT COUNT(DISTINCT s.id) AS count
         FROM students s
         JOIN match_scores m ON m."studentId" = s.id
-        WHERE s."socialCategory" IN ('SC', 'ST', 'OBC')
-           OR s."districtType" IN ('RURAL', 'ASPIRATIONAL')
-      `),
+        WHERE s."socialCategory"::text = ANY($1)
+           OR s."districtType"::text = ANY($2)
+      `,
+        [UNDERREPRESENTED_CATEGORIES, UNDERREPRESENTED_DISTRICTS],
+      ),
     ]);
 
     const n = (v: string | null | undefined) => Number(v ?? 0);

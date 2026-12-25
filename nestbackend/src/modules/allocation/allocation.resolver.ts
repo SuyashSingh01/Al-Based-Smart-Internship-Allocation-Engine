@@ -10,6 +10,7 @@ import { AllocationService } from './allocation.service';
 import { AllocationRound } from './entities/allocation-round.entity';
 import { Allocation, AllocationStatus } from './entities/allocation.entity';
 import { StartAllocationRoundInput } from './dto/allocation-round.input';
+import { FairnessReport } from './dto/fairness-report.output';
 
 @Resolver(() => AllocationRound)
 @UseGuards(GqlAuthGuard, RolesGuard)
@@ -66,6 +67,13 @@ export class AllocationResolver {
     @Args('take', { type: () => Int, nullable: true, defaultValue: 100 }) take?: number,
   ): Promise<Allocation[]> {
     return this.allocation.results(roundId, { status, skip, take });
+  }
+
+  /** Selection rates by social category and district type, impact ratios, and unmet quotas. */
+  @Query(() => FairnessReport)
+  @Roles(UserRole.ADMIN)
+  allocationFairness(@Args('roundId', { type: () => ID }) roundId: string): Promise<FairnessReport> {
+    return this.allocation.fairnessReport(roundId);
   }
 
   /** The caller's published allocations. */
