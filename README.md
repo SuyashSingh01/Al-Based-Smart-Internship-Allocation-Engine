@@ -169,21 +169,19 @@ Enterprise-grade backend with:
 ### 3. **Frontend Application (Next.js/React)** ✅
 **Location**: `frontend/`
 
-Modern, responsive UI with:
-- **AI Matching Dashboard**: Real-time visualization of matching results
-- **Student Management**: Forms to add/edit student profiles
-- **Internship Management**: Create and manage internship opportunities
-- **Analytics Dashboard**: Visual insights with charts (Recharts)
-- **Beautiful UI**: TailwindCSS with modern design patterns
-- **Responsive Design**: Mobile-first approach
+A Next.js 14 app (Apollo Client + TailwindCSS) wired to the GraphQL API, with a view for each role:
+- **Guests**: browse and search internships and the company directory; sign up or log in (email, Google, Meta)
+- **Students**: build a profile, get AI recommendations with an 8-factor explanation per match, apply, track and withdraw applications, see published allocations
+- **Companies**: manage the company profile, post / edit / close / delete listings, review applicants ranked by match score, shortlist / accept / reject, search candidates
+- **Admins**: platform stats and ML health, batch matching with live progress, reservation policies, allocation rounds (results, fairness report, publish / cancel), and user / record management
 
-**Key Components**:
-- `app/page.tsx`: Main application page
-- `components/MatchingDashboard.tsx`: AI matching interface
-- `components/MatchResults.tsx`: Match visualization
-- `components/AnalyticsDashboard.tsx`: Analytics and insights
-- `components/StudentForm.tsx`: Student data entry
-- `components/InternshipForm.tsx`: Internship creation
+**Run it**: start the backend (port 3000), then `cd frontend && npm install && npm run dev`. The app serves on **http://localhost:3001**, the origin the backend's CORS (`CLIENT_URL`) allows by default. Point it at another API with `NEXT_PUBLIC_API_URL` (see `frontend/.env.example`).
+
+**Layout**:
+- `app/`: routes (`/`, `/internships/[id]`, `/companies`, `/login`, `/register`, `/auth/callback`, `/student/*`, `/company/*`, `/admin/*`)
+- `lib/graphql/`: Apollo client (bearer token, refresh-and-retry on expiry), fragments and operations
+- `lib/auth/`: session handling and role routing
+- `components/ui/`: shared primitives; `components/<domain>/`: feature components
 
 ### 4. **Infrastructure & Deployment** ✅
 
